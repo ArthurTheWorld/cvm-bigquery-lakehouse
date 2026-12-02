@@ -61,6 +61,48 @@ def run_load(months: List[str], cad_date: str, project: str, bucket: str, prefix
     return result
 
 
+def month_start(yyyymm: str) -> date:
+    """'202610' -> 2026-10-01. Valida o formato: o valor vai para dentro de um script SQL."""
+    if not (isinstance(yyyymm, str) and len(yyyymm) == 6 and yyyymm.isdigit()):
+        raise ValueError(f"mês inválido: {yyyymm!r} (esperado AAAAMM)")
+    year, month = int(yyyymm[:4]), int(yyyymm[4:])
+    return date(year, month, 1)  # month fora de 1-12 levanta ValueError
+
+
+def _bq_client(project: str, client=None):
+    if client is not None:
+        return client
+    from google.cloud import bigquery
+
+    return bigquery.Client(project=project)
+
+
+def run_history(months: List[str], project: str, client=None) -> Dict[str, Dict[str, int]]:
+    """Atualiza o histórico tipo 2 (marts.fundo_mes_historico) de cada mês, DEPOIS do dbt build.
+    Cada chamada é transacional e idempotente (ver bigquery/routines/sp_historico_fundo_mes.sql)."""
+    days = {month: month_start(month) for month in months}  # valida TUDO antes de enviar qualquer SQL
+    client = _bq_client(project, client)
+    result: Dict[str, Dict[str, int]] = {}
+    for month, day in days.items():
+        script = (
+            "DECLARE fechadas INT64; DECLARE inseridas INT64;\n"
+            f"CALL `{project}.marts.sp_historico_fundo_mes`(DATE '{day.isoformat()}', fechadas, inseridas);\n"
+            "SELECT fechadas, inseridas;"
+        )
+        row = next(iter(client.query(script).result()))
+        result[month] = {"fechadas": int(row["fechadas"]), "inseridas": int(row["inseridas"])}
+    return result
+
+
+def run_quality_audit(month: str, project: str, fail_on_alert: bool = False, client=None) -> None:
+    """Grava as métricas de qualidade do mês em marts.dq_audit_log. Com fail_on_alert=True a
+    tarefa falha se alguma métrica estiver em ALERTA."""
+    client = _bq_client(project, client)
+    day = month_start(month)
+    flag = "TRUE" if fail_on_alert else "FALSE"
+    client.query(f"CALL `{project}.marts.sp_auditoria_qualidade`(DATE '{day.isoformat()}', {flag});").result()
+
+
 def settings() -> Dict[str, str]:
     """Configuração por variável de ambiente (no Composer: variáveis de ambiente do ambiente)."""
     required = ["GCP_PROJECT", "CVM_BUCKET"]

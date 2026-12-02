@@ -1,0 +1,133 @@
+// =====================================================================================================
+// Medidas DAX do modelo semântico "Mercado de Fundos" (fonte: BigQuery, dataset marts).
+//
+// ESTADO: escritas para o modelo descrito em model_spec.md; NÃO foram executadas no Power BI Desktop
+// (o ambiente onde foram escritas não roda Power BI). Valide cada medida contra bi/reconciliation.sql:
+// o SQL calcula o mesmo número direto no BigQuery. Se a medida e o SQL divergirem, o erro é da medida.
+//
+// Convenção de aditividade (importa em entrevista):
+//   estoque (semi-aditivo): PL, cotistas, cota   -> soma entre fundos, NUNCA entre meses
+//   fluxo (aditivo):        captação, resgate    -> soma entre fundos e entre meses
+//   razão (não aditiva):    rentabilidade        -> pondera, nunca soma nem média simples
+// =====================================================================================================
+
+
+// ---------- Tabelas calculadas (Modelagem > Nova tabela) ----------------------------------------------
+
+// Dimensão de mês (chave única para relacionar com agg_fundo_mensal[mes])
+Mes =
+ADDCOLUMNS (
+    DISTINCT ( SELECTCOLUMNS ( 'agg_fundo_mensal', "Mes", 'agg_fundo_mensal'[mes] ) ),
+    "Ano", YEAR ( [Mes] ),
+    "Mês nº", MONTH ( [Mes] ),
+    "Ano-Mês", FORMAT ( [Mes], "yyyy-MM" )
+)
+
+// Calendário diário, para a página de detalhe do fundo. Marque como "tabela de datas".
+Calendario =
+CALENDAR ( MIN ( 'fct_fundo_dia'[dt_comptc] ), MAX ( 'fct_fundo_dia'[dt_comptc] ) )
+
+
+// ---------- Fluxo (aditivo) ---------------------------------------------------------------------------
+
+Captação = SUM ( 'agg_fundo_mensal'[captacao_mes] )
+
+Resgate = SUM ( 'agg_fundo_mensal'[resgate_mes] )
+
+Captação Líquida = SUM ( 'agg_fundo_mensal'[captacao_liquida_mes] )
+
+Captação Líquida 12M =
+VAR MesAtual = MAX ( 'Mes'[Mes] )
+VAR Inicio = EDATE ( MesAtual, -11 )
+RETURN
+    CALCULATE (
+        [Captação Líquida],
+        ALL ( 'Mes' ),
+        'Mes'[Mes] >= Inicio,
+        'Mes'[Mes] <= MesAtual
+    )
+
+
+// ---------- Estoque (semi-aditivo): último mês COM DADO dentro do filtro atual -------------------------
+
+PL Final =
+CALCULATE (
+    SUM ( 'agg_fundo_mensal'[pl_final] ),
+    LASTNONBLANK ( 'Mes'[Mes], CALCULATE ( COUNTROWS ( 'agg_fundo_mensal' ) ) )
+)
+
+Cotistas Final =
+CALCULATE (
+    SUM ( 'agg_fundo_mensal'[cotistas_final] ),
+    LASTNONBLANK ( 'Mes'[Mes], CALCULATE ( COUNTROWS ( 'agg_fundo_mensal' ) ) )
+)
+
+// Sem DATEADD de propósito: a dimensão Mes só tem inícios de mês (não é uma tabela de datas contínua).
+PL Mês Anterior =
+VAR MesAnterior = EDATE ( MAX ( 'Mes'[Mes] ), -1 )
+RETURN
+    CALCULATE ( SUM ( 'agg_fundo_mensal'[pl_final] ), 'Mes'[Mes] = MesAnterior )
+
+Variação PL % =
+DIVIDE ( [PL Final] - [PL Mês Anterior], [PL Mês Anterior] )
+
+
+// ---------- Razão: ponderada pelo patrimônio ----------------------------------------------------------
+// Aproximação assumida: pondera pelo PL FINAL do mês. O peso teoricamente correto é o PL no início do
+// período; trocá-lo exigiria a coluna de PL do mês anterior no mart.
+
+Rentabilidade Ponderada =
+VAR ComRetorno =
+    FILTER ( 'agg_fundo_mensal', NOT ISBLANK ( 'agg_fundo_mensal'[rentabilidade_mes] ) )
+RETURN
+    DIVIDE (
+        SUMX ( ComRetorno, 'agg_fundo_mensal'[rentabilidade_mes] * 'agg_fundo_mensal'[pl_final] ),
+        SUMX ( ComRetorno, 'agg_fundo_mensal'[pl_final] )
+    )
+
+
+// ---------- Contagens e participação ------------------------------------------------------------------
+
+Fundos = DISTINCTCOUNT ( 'agg_fundo_mensal'[fundo_cnpj] )
+
+Fundos com Captação Positiva =
+COUNTROWS ( FILTER ( VALUES ( 'agg_fundo_mensal'[fundo_cnpj] ), [Captação Líquida] > 0 ) )
+
+Participação da Gestora =
+DIVIDE ( [PL Final], CALCULATE ( [PL Final], ALL ( 'dim_gestoras' ) ) )
+
+Ranking da Gestora por PL =
+RANKX ( ALL ( 'dim_gestoras'[gestor_nome] ), [PL Final], , DESC, DENSE )
+
+
+// ---------- Página de detalhe do fundo (grão diário) --------------------------------------------------
+
+Cota (último dia) =
+CALCULATE (
+    MAX ( 'fct_fundo_dia'[vl_quota] ),
+    LASTNONBLANK ( 'Calendario'[Date], CALCULATE ( COUNTROWS ( 'fct_fundo_dia' ) ) )
+)
+
+PL Diário (último dia) =
+CALCULATE (
+    SUM ( 'fct_fundo_dia'[vl_patrim_liq] ),
+    LASTNONBLANK ( 'Calendario'[Date], CALCULATE ( COUNTROWS ( 'fct_fundo_dia' ) ) )
+)
+
+Captação Líquida do Dia = SUM ( 'fct_fundo_dia'[captacao_liquida] )
+
+
+// ---------- Governança: reapresentações e qualidade ---------------------------------------------------
+
+// Versões antigas guardadas pelo histórico tipo 2 = quantas vezes um fundo corrigiu um informe.
+Reapresentações =
+CALCULATE ( COUNTROWS ( 'fundo_mes_historico' ), 'fundo_mes_historico'[is_current] = FALSE () )
+
+Alertas na Última Auditoria =
+VAR UltimaExecucao = MAX ( 'dq_audit_log'[run_ts] )
+RETURN
+    CALCULATE (
+        COUNTROWS ( 'dq_audit_log' ),
+        'dq_audit_log'[run_ts] = UltimaExecucao,
+        'dq_audit_log'[status] = "ALERTA"
+    )

@@ -4,3 +4,5 @@ numpy>=1.26
 pytest>=8
 python-hcl2>=4
 pyyaml>=6
+sqlglot>=25      # valida o SQL das procedures no dialeto BigQuery
+duckdb>=1.1      # executa a lógica das procedures e das consultas de conferência

@@ -1,7 +1,7 @@
 """
 DAG: CVM (informe diário + cadastro) -> GCS -> BigQuery raw -> dbt (staging/marts).
 
-  fetch_to_gcs -> load_raw -> dbt_source_freshness -> dbt_build
+  fetch_to_gcs -> load_raw -> dbt_source_freshness -> dbt_build -> historico_fundo_mes -> auditoria_qualidade
 
 Dias úteis, 08h de Brasília. Idempotente de ponta a ponta: o download pula arquivos
 idênticos, a carga substitui a partição do mês e o dbt reprocessa por _loaded_at.
@@ -47,6 +47,19 @@ def _load(ti, **context):
     return cvm_tasks.run_load(fetched["months"], fetched["cad_date"], cfg["project"], cfg["bucket"], cfg["prefix"])
 
 
+def _history(ti, **context):
+    cfg = cvm_tasks.settings()
+    fetched = ti.xcom_pull(task_ids="fetch_to_gcs")
+    return cvm_tasks.run_history(fetched["months"], cfg["project"])
+
+
+def _audit(ti, **context):
+    cfg = cvm_tasks.settings()
+    fetched = ti.xcom_pull(task_ids="fetch_to_gcs")
+    # audita o mês mais recente da janela; só registra (não derruba a DAG): quem decide é quem lê o log
+    cvm_tasks.run_quality_audit(fetched["months"][-1], cfg["project"], fail_on_alert=False)
+
+
 DBT_DIR = os.getenv("DBT_PROJECT_DIR", "/home/airflow/gcs/dags/dbt_project")
 DBT_TARGET = os.getenv("DBT_TARGET", "dev")  # dev = OAuth/ADC; no Composer é a conta de serviço do ambiente
 
@@ -70,4 +83,6 @@ with DAG(
         task_id="dbt_build",
         bash_command=f"cd {DBT_DIR} && dbt build --target {DBT_TARGET}",
     )
-    fetch_to_gcs >> load_raw >> source_freshness >> dbt_build
+    historico = PythonOperator(task_id="historico_fundo_mes", python_callable=_history)
+    auditoria = PythonOperator(task_id="auditoria_qualidade", python_callable=_audit)
+    fetch_to_gcs >> load_raw >> source_freshness >> dbt_build >> historico >> auditoria

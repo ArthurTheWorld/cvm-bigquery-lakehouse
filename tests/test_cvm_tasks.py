@@ -59,3 +59,53 @@ def test_settings_requires_project_and_bucket(monkeypatch):
     monkeypatch.setenv("CVM_BUCKET", "b")
     cfg = ct.settings()
     assert cfg["prefix"] == "cvm" and cfg["months_back"] == 2 and cfg["dbt_target"] == "dev"
+
+
+class FakeRows:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def result(self):
+        return self.rows
+
+
+class FakeRoutineBQ:
+    """Responde o SELECT final do script de histórico e registra tudo o que foi enviado."""
+
+    def __init__(self, counts=(0, 3)):
+        self.counts, self.sent = counts, []
+
+    def query(self, sql):
+        self.sent.append(sql)
+        return FakeRows([{"fechadas": self.counts[0], "inseridas": self.counts[1]}])
+
+
+def test_month_start_validates_the_value_that_goes_into_sql():
+    assert ct.month_start("202610") == date(2026, 10, 1)
+    for bad in ["2026-10", "20261", "2026100", "abcdef", "202613", "202600", "", None, "2026'; drop"]:
+        with pytest.raises((ValueError, TypeError)):
+            ct.month_start(bad)
+
+
+def test_run_history_calls_the_procedure_once_per_month_and_returns_counts():
+    bq = FakeRoutineBQ(counts=(2, 5))
+    out = ct.run_history(["202609", "202610"], "meu-projeto-gcp", client=bq)
+    assert out == {"202609": {"fechadas": 2, "inseridas": 5}, "202610": {"fechadas": 2, "inseridas": 5}}
+    assert len(bq.sent) == 2
+    assert "CALL `meu-projeto-gcp.marts.sp_historico_fundo_mes`(DATE '2026-09-01', fechadas, inseridas)" in bq.sent[0]
+    assert "DATE '2026-10-01'" in bq.sent[1]
+
+
+def test_run_history_refuses_a_bad_month_before_sending_anything():
+    bq = FakeRoutineBQ()
+    with pytest.raises(ValueError):
+        ct.run_history(["202610", "bad"], "meu-projeto-gcp", client=bq)
+    assert bq.sent == []              # valida todos os meses antes de enviar qualquer SQL
+
+
+def test_run_quality_audit_passes_the_failure_flag():
+    bq = FakeRoutineBQ()
+    ct.run_quality_audit("202610", "meu-projeto-gcp", client=bq)
+    ct.run_quality_audit("202610", "meu-projeto-gcp", fail_on_alert=True, client=bq)
+    assert bq.sent[0].endswith("(DATE '2026-10-01', FALSE);") and bq.sent[1].endswith("(DATE '2026-10-01', TRUE);")
+    assert "sp_auditoria_qualidade" in bq.sent[0]

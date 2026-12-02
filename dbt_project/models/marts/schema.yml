@@ -9,6 +9,7 @@ models:
       - name: fundo_cnpj
         data_tests: [unique, not_null]
       - name: gestor_chave
+        description: '{{ doc("gestor_chave") }}'
         data_tests: [not_null]
       - name: gestor_nome
         data_tests: [not_null]
@@ -29,9 +30,25 @@ models:
         data_tests: [not_null]
 
   - name: agg_fundo_mensal
+    description: >
+      Resumo mensal por fundo/classe/subclasse, pronto para BI. Fonte do histórico tipo 2
+      (`marts.fundo_mes_historico`).
+    config:
+      meta:
+        owner: engenharia-de-dados
+        contains_pii: false
+        consumers: [painel_mercado_fundos]
     columns:
       - name: agg_sk
         data_tests: [unique, not_null]
+      - name: fundo_cnpj
+        description: '{{ doc("fundo_cnpj") }}'
+      - name: pl_final
+        description: '{{ doc("pl_final") }}'
+      - name: captacao_liquida_mes
+        description: '{{ doc("captacao_liquida") }}'
+      - name: rentabilidade_mes
+        description: '{{ doc("rentabilidade_mes") }}'
 
   - name: agg_mercado_mensal
     columns:

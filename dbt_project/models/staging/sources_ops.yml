@@ -1,0 +1,15 @@
+version: 2
+
+# Tabelas mantidas por stored procedures do BigQuery (bigquery/routines/), não pelo dbt. Declará-las como
+# source as coloca no grafo de linhagem, ligadas aos marts de onde vêm.
+sources:
+  - name: ops
+    description: Tabelas operacionais criadas por ci/deploy_routines.py e alimentadas pelas procedures.
+    schema: marts
+    tables:
+      - name: fundo_mes_historico
+        description: >
+          Versões (SCD tipo 2) do resumo mensal por fundo, com a janela de validade. Alimentada por
+          `sp_historico_fundo_mes` a partir de `agg_fundo_mensal`, após cada `dbt build`.
+      - name: dq_audit_log
+        description: Métricas de qualidade por execução e mês (`sp_auditoria_qualidade`).

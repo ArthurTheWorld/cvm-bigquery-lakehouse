@@ -1,0 +1,31 @@
+version: 2
+
+# Quem consome o quê. Aparece no grafo de linhagem do `dbt docs` e faz uma mudança em um mart mostrar
+# quais dashboards ela afeta.
+exposures:
+  - name: painel_mercado_fundos
+    label: Painel de mercado de fundos (Power BI)
+    type: dashboard
+    maturity: medium
+    description: >
+      Visão executiva: patrimônio e captação líquida por classe e por mês, ranking de gestoras,
+      rentabilidade ponderada. Modelo semântico e medidas DAX em `bi/powerbi/`.
+    depends_on:
+      - ref('agg_mercado_mensal')
+      - ref('agg_gestora_mensal')
+      - ref('agg_fundo_mensal')
+      - ref('dim_fundos')
+    owner:
+      name: Luiz Arthur Rufino Rodrigues
+
+  - name: painel_fundo_detalhe
+    label: Detalhe do fundo (Power BI)
+    type: dashboard
+    maturity: medium
+    description: Evolução diária de cota, patrimônio e fluxo de um fundo; histórico das reapresentações.
+    depends_on:
+      - ref('fct_fundo_dia')
+      - ref('dim_fundos')
+      - source('ops', 'fundo_mes_historico')
+    owner:
+      name: Luiz Arthur Rufino Rodrigues

@@ -27,6 +27,7 @@ orquestrado por **Airflow / Cloud Composer** e provisionado com **Terraform**.
 - [O que o projeto demonstra](#o-que-o-projeto-demonstra)
 - [Os dados](#os-dados)
 - [Modelo de dados](#modelo-de-dados)
+- [Camada de Business Insights (stored procedures, custo, linhagem e DAX)](#camada-de-business-insights)
 - [Estrutura do repositório](#estrutura-do-repositório)
 - [Como executar](#como-executar)
 - [Decisões de arquitetura](#decisões-de-arquitetura)
@@ -69,6 +70,10 @@ flowchart LR
 | **IAM por dataset**, menor privilégio (o raw não é legível pelo consumo) | [`infra/terraform/main.tf`](infra/terraform/main.tf) |
 | **LGPD por minimização de dados** (CPF vira hash, diretor é descartado) | [`stg_cad_fi.sql`](dbt_project/models/staging/stg_cad_fi.sql), [`dim_fundos.sql`](dbt_project/models/marts/dim_fundos.sql) |
 | Cloud Composer (Airflow) com DAG idempotente | [`orchestration/dags/`](orchestration/dags) |
+| **Stored procedures** do BigQuery: histórico tipo 2 com `MERGE`-like transacional e auditoria de qualidade | [`bigquery/routines/`](bigquery/routines) |
+| **Prova de custo** da partição e do cluster (dry-run e bytes cobrados) | [`ci/cost_report.py`](ci/cost_report.py) |
+| **Documentação e linhagem** do dbt publicadas, com *exposures* | [`models/exposures.yml`](dbt_project/models/exposures.yml), [`docs.md`](dbt_project/models/docs.md) |
+| **Modelo semântico e medidas DAX** (Power BI) com conferência em SQL | [`bi/`](bi) |
 | CI com dbt em **datasets efêmeros** e limpeza com trava de segurança | [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`ci/bq_cleanup.py`](ci/bq_cleanup.py) |
 
 ## Os dados
@@ -127,6 +132,54 @@ dia) e `stg_cad_fi` (último snapshot, uma linha por fundo).
 | `dim_fundos` | um fundo | Gestor PF **pseudonimizado**; sem CPF e sem diretor |
 | `dim_gestoras` | um gestor | PJ pelo CNPJ; PF pelo hash do CPF |
 
+## Camada de Business Insights
+
+Esta camada leva o pipeline até quem consome: histórico auditável, custo medido, documentação com
+linhagem e o modelo semântico do Power BI.
+
+### Histórico tipo 2 das reapresentações (`sp_historico_fundo_mes`)
+
+O dbt reconstrói `agg_fundo_mensal` a cada execução, então quando um fundo reapresenta o informe e o
+patrimônio muda, o valor antigo some. A procedure [`sp_historico_fundo_mes`](bigquery/routines/sp_historico_fundo_mes.sql)
+guarda cada versão em `marts.fundo_mes_historico` com `valid_from`, `valid_to` e `is_current`, para responder
+"o que sabíamos em tal data?". Dois comandos numa **transação**: `UPDATE` fecha a versão vigente que mudou e
+`INSERT` abre a nova. É **idempotente** (rodar de novo sem mudança não faz nada) e, se o `INSERT` falhar, o
+`UPDATE` é desfeito, então nunca fica um fundo sem versão vigente. A DAG a chama depois do `dbt build`.
+
+### Auditoria de qualidade (`sp_auditoria_qualidade`)
+
+[`sp_auditoria_qualidade`](bigquery/routines/sp_auditoria_qualidade.sql) roda 5 métricas por mês (linhas,
+cota ≤ 0, patrimônio negativo, fundos sem cadastro, chaves duplicadas) com `EXECUTE IMMEDIATE`, **passando o
+mês como parâmetro** (`@mes`), e grava o resultado em `marts.dq_audit_log`. Complementa os testes do dbt: o dbt
+diz se o build passou; o log guarda a **história** das métricas.
+
+### Custo medido
+
+[`ci/cost_report.py`](ci/cost_report.py) compara quatro consultas típicas sobre `fct_fundo_dia` (varredura
+total, um mês, um fundo, um fundo e um mês). O **dry-run** mostra o efeito da partição; o `--execute` (com teto
+de bytes) mostra o do cluster nos bytes cobrados. O relatório sai em [`docs/COST_REPORT.md`](docs/COST_REPORT.md),
+que está vazio até você rodá-lo no seu projeto: os números dependem dos seus dados.
+
+### Documentação e linhagem
+
+O CI gera o site do `dbt docs` **sem conectar ao BigQuery** (`--empty-catalog`) e o publica no GitHub Pages.
+Há descrições de negócio (`docs.md`), as tabelas das procedures declaradas como *source* e dois *exposures*
+(os painéis do Power BI), então uma mudança em um mart mostra quais painéis ela afeta.
+
+### Power BI
+
+[`bi/powerbi/`](bi/powerbi) traz a especificação do modelo estrela e 20 medidas DAX, separadas em fluxo
+(aditivo), estoque (semi-aditivo, com `LASTNONBLANK`) e razão (rentabilidade ponderada pelo patrimônio).
+[`bi/reconciliation.sql`](bi/reconciliation.sql) calcula as mesmas métricas direto no BigQuery para você
+conferir o DAX.
+
+### Como implantar esta camada
+
+```bash
+python ci/deploy_routines.py --project $GCP_PROJECT     # cria as 2 tabelas e as 2 procedures (depois do 1º dbt build)
+python ci/cost_report.py --project $GCP_PROJECT --month 2026-10-01
+```
+
 ## Estrutura do repositório
 
 ```text
@@ -143,7 +196,16 @@ dia) e `stg_cad_fi` (último snapshot, uma linha por fundo).
 │   └── tests/                # 4 testes singulares (severity warn)
 ├── orchestration/dags/       # DAG do Airflow + lógica das tarefas (sem dependência de Airflow)
 ├── infra/terraform/          # bucket, datasets, IAM, orçamento, Composer (opcional)
+├── bigquery/
+│   ├── ddl/                  # tabelas de apoio: histórico tipo 2 e log de auditoria
+│   └── routines/             # stored procedures: sp_historico_fundo_mes, sp_auditoria_qualidade
+├── bi/
+│   ├── powerbi/              # measures.dax + model_spec.md (modelo estrela, atualização incremental, RLS)
+│   └── reconciliation.sql    # as mesmas métricas em SQL, para conferir o DAX
+├── docs/COST_REPORT.md       # preenchido por ci/cost_report.py no seu projeto
 ├── ci/bq_cleanup.py          # derruba datasets efêmeros do CI (com trava de segurança)
+├── ci/deploy_routines.py     # cria as tabelas e procedures no BigQuery (idempotente)
+├── ci/cost_report.py         # mede bytes lidos: partição e cluster
 ├── tests/                    # pytest + harness de validação dos modelos em DuckDB
 ├── requirements.txt          # operar o pipeline (dbt-bigquery, clientes do Google)
 ├── requirements-dev.txt      # rodar os testes
@@ -161,7 +223,7 @@ cd cvm-bigquery-lakehouse
 # 1) Testes unitários
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-python -m pytest                        # 96 testes
+python -m pytest                        # 139 testes
 deactivate
 
 # 2) Harness: roda os modelos dbt em DuckDB sobre dados sintéticos com defeitos conhecidos
@@ -287,7 +349,7 @@ têm macros próprios.
 ## Testes e validação
 
 ```bash
-python -m pytest                                                # 96 testes (requirements-dev.txt)
+python -m pytest                                                # 139 testes (requirements-dev.txt)
 python tests/validate_models_duckdb.py                          # requirements-harness.txt
 python tests/validate_models_duckdb.py --negative-control
 ```
@@ -296,7 +358,7 @@ python tests/validate_models_duckdb.py --negative-control
 
 | O quê | Como |
 |---|---|
-| **96 testes `pytest`** | Ingestão (404 vs erro de servidor, fallback entre URLs, página HTML servida com HTTP 200 **rejeitada antes de entrar no landing**, idempotência por MD5, Latin-1); carregador BigQuery com cliente falso (SQL gerado, ordem das chamadas, limpeza em falha, schema drift, contagem pós-carga, nomes validados contra injeção); gerador sintético (a "verdade" gravada bate com os arquivos); lógica das tarefas; DAG; **postura de segurança do Terraform** (o consumo só lê o `marts`; Composer e orçamento são opt-in); trava da limpeza do CI |
+| **139 testes `pytest`** | Ingestão (404 vs erro de servidor, fallback entre URLs, página HTML servida com HTTP 200 **rejeitada antes de entrar no landing**, idempotência por MD5, Latin-1); carregador BigQuery com cliente falso (SQL gerado, ordem das chamadas, limpeza em falha, schema drift, contagem pós-carga, nomes validados contra injeção); gerador sintético (a "verdade" gravada bate com os arquivos); lógica das tarefas; DAG; **postura de segurança do Terraform** (o consumo só lê o `marts`; Composer e orçamento são opt-in); trava da limpeza do CI |
 | **Lógica dos modelos dbt** em DuckDB | 8 modelos e 37 nós (33 passam, 4 `warn`), em 3 fases (carga inicial → meses novos → **correção em mês já fechado**) e comparado com um full-refresh |
 | Resultado **incremental == full-refresh** | Inclui a correção feita em um mês fechado e a mudança de schema do cadastro (coluna nova + coluna removida) |
 | Silver/Gold == **recálculo independente em pandas** | Linhas, cota de cada fundo/dia (a **última** linha do arquivo vence), fluxo e **rentabilidade mensal** de 250 séries recalculadas à mão: 0 divergências |
@@ -304,6 +366,11 @@ python tests/validate_models_duckdb.py --negative-control
 | **LGPD** | Varredura de todos os campos de texto do Silver e do Gold: **nenhum dos 52 CPFs e nenhum dos 115 nomes** (diretores e gestores PF) aparece; `gestor_chave` de PF confere com o SHA-256 calculado em `hashlib` |
 | **Controle negativo** | Com um filtro incremental ingênuo (por mês), a correção do mês fechado se perde e o harness **detecta** (soma das cotas 423.291,58 vs 423.295,62 no full-refresh) |
 | `dbt parse` com o **adaptador real do BigQuery** | Sem warnings. Os macros foram renderizados com esse adaptador e o SQL conferido com um parser no dialeto BigQuery |
+| **Histórico tipo 2** (lógica) | Os blocos `UPDATE` e `INSERT` da procedure **rodam em DuckDB** com dados construídos à mão: carga inicial, reexecução sem mudança (nada acontece), reapresentação (fecha 1 e abre 1, sem buraco entre `valid_to` e `valid_from`), mudança em cada coluna acompanhada, `NULL` para valor, subclasses e meses independentes. **Controle negativo**: sem o `UPDATE`, a reapresentação se perde |
+| **Auditoria** (lógica) | As 5 consultas rodam em DuckDB e contam **exatamente** os defeitos plantados, só dentro do mês (31/10 entra; 30/09 e 01/11 não) |
+| **Custo** (lógica) | `cost_report.py` testado com cliente falso: dry-run sem teto, `--execute` com `maximum_bytes_billed`, entradas validadas contra injeção, percentuais conferidos à mão |
+| **DAX** (consistência, não execução) | Só cita tabelas e colunas que existem nos modelos; parênteses fecham; as consultas de conferência dão o número esperado (1.000; 113; 0,035; 60%) em DuckDB |
+| `dbt parse` e `dbt docs generate --empty-catalog` | Com o adaptador real do BigQuery, sem warnings; *exposures*, *sources* e blocos de documentação resolvidos no manifesto |
 | DAG | Carregada num `DagBag` real do Airflow 3 (4 tarefas encadeadas, `max_active_runs=1`) |
 
 Renderizar o SQL com o adaptador real achou **3 bugs que o DuckDB nunca mostraria**: o filtro
@@ -323,6 +390,15 @@ O desenvolvimento aconteceu **sem acesso ao portal da CVM nem a uma conta GCP**.
 - **`terraform validate` / `apply`** (só a sintaxe HCL foi checada; o CI roda `fmt -check` e
   `validate`) e o **Composer**.
 - O job `dbt-build-on-bigquery` do CI.
+- **As stored procedures no BigQuery real.** Em DuckDB provei a lógica das instruções, mas não a semântica do BigQuery:
+  transação dentro de script, `@@row_count`, `EXECUTE IMMEDIATE ... INTO` e a criação da tabela de histórico com
+  `CREATE TABLE ... AS SELECT ... WHERE FALSE`. O parser de SQL que usei não entende o corpo de procedures, então o
+  esqueleto de scripting só foi conferido por contagem de blocos. Rode `ci/deploy_routines.py` e teste com
+  `CALL`; é o primeiro lugar onde pode aparecer um erro de sintaxe.
+- **O Power BI.** As medidas DAX **nunca foram executadas** e o `.pbix` não existe. A conferência com
+  `bi/reconciliation.sql` é o passo que falta.
+- **O `cost_report.py` contra o BigQuery**, e o job de publicação no GitHub Pages (exige habilitar Pages com origem
+  "GitHub Actions" no repositório).
 - A **cobertura real** do cadastro: com dados reais, quantos fundos do informe não têm cadastro
   (o pipeline os reporta, mas o número de 40 é do dado sintético).
 

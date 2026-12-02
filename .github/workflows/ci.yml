@@ -35,6 +35,51 @@ jobs:
       - run: dbt parse
         working-directory: dbt_project
 
+  dbt-docs:
+    name: Documentação e linhagem do dbt (site estático, sem conexão ao BigQuery)
+    runs-on: ubuntu-latest
+    env:
+      GCP_PROJECT: projeto-ficticio
+      DBT_PROFILES_DIR: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install dbt-bigquery
+      # --empty-catalog: não consulta o BigQuery (o site fica sem os tipos das colunas, mas com linhagem,
+      # descrições, testes e exposures)
+      - run: dbt docs generate --empty-catalog --no-compile
+        working-directory: dbt_project
+      - run: mkdir site && cp dbt_project/target/index.html dbt_project/target/manifest.json dbt_project/target/catalog.json site/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dbt-docs
+          path: site/
+
+  publish-docs:
+    name: Publicar a documentação no GitHub Pages
+    # Só na main. Exige Settings > Pages > Source: GitHub Actions; sem isso o job falha e o CI segue.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: dbt-docs
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dbt-docs
+          path: site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
+
   validate-models:
     name: Lógica dos modelos dbt em DuckDB (incremental, reapresentação, mudança de schema, LGPD)
     runs-on: ubuntu-latest
